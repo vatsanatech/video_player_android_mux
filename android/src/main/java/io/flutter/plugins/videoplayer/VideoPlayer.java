@@ -1,305 +1,464 @@
+// Copyright 2013 The Flutter Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
 package io.flutter.plugins.videoplayer;
 
-import static com.google.android.exoplayer2.Player.REPEAT_MODE_ALL;
-import static com.google.android.exoplayer2.Player.REPEAT_MODE_OFF;
+import static androidx.media3.common.Player.REPEAT_MODE_ALL;
+import static androidx.media3.common.Player.REPEAT_MODE_OFF;
 
-import android.content.Context;
-import android.net.Uri;
-import android.util.Log;
-import android.view.Surface;
+import android.os.Handler;
+import android.os.Looper;
 import androidx.annotation.NonNull;
-import androidx.annotation.VisibleForTesting;
-import com.google.android.exoplayer2.C;
-import com.google.android.exoplayer2.ExoPlayer;
-import com.google.android.exoplayer2.Format;
-import com.google.android.exoplayer2.MediaItem;
-import com.google.android.exoplayer2.PlaybackException;
-import com.google.android.exoplayer2.PlaybackParameters;
-import com.google.android.exoplayer2.Player;
-import com.google.android.exoplayer2.audio.AudioAttributes;
-import com.google.android.exoplayer2.source.MediaSource;
-import com.google.android.exoplayer2.source.ProgressiveMediaSource;
-import com.google.android.exoplayer2.source.dash.DashMediaSource;
-import com.google.android.exoplayer2.source.dash.DefaultDashChunkSource;
-import com.google.android.exoplayer2.source.hls.HlsMediaSource;
-import com.google.android.exoplayer2.source.smoothstreaming.DefaultSsChunkSource;
-import com.google.android.exoplayer2.source.smoothstreaming.SsMediaSource;
-import com.google.android.exoplayer2.upstream.DataSource;
-import com.google.android.exoplayer2.upstream.DefaultDataSource;
-import com.google.android.exoplayer2.upstream.DefaultHttpDataSource;
-import com.google.android.exoplayer2.util.Util;
-import com.mux.stats.sdk.core.model.CustomData;
-import com.mux.stats.sdk.core.model.CustomerData;
-import com.mux.stats.sdk.core.model.CustomerVideoData;
-import com.mux.stats.sdk.core.model.CustomerViewData;
-import com.mux.stats.sdk.muxstats.MuxStatsExoPlayer;
-import io.flutter.plugin.common.EventChannel;
-import io.flutter.view.TextureRegistry;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashMap;
+import androidx.annotation.Nullable;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackParameters;
+import androidx.media3.common.TrackGroup;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.Tracks;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import io.flutter.view.TextureRegistry.SurfaceProducer;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.Objects;
 
-final class VideoPlayer {
-    private static final String FORMAT_SS = "ss";
-    private static final String FORMAT_DASH = "dash";
-    private static final String FORMAT_HLS = "hls";
-    private static final String FORMAT_OTHER = "other";
+/**
+ * A class responsible for managing video playback using {@link ExoPlayer}.
+ *
+ * <p>It provides methods to control playback, adjust volume, and handle seeking.
+ */
+public abstract class VideoPlayer implements VideoPlayerInstanceApi {
+  @NonNull protected final VideoPlayerCallbacks videoPlayerEvents;
+  @Nullable protected final SurfaceProducer surfaceProducer;
+  @Nullable private DisposeHandler disposeHandler;
+  @Nullable private ExoPlayerEventListener exoPlayerEventListener;
+  @NonNull protected ExoPlayer exoPlayer;
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi @Nullable protected DefaultTrackSelector trackSelector;
 
-    private ExoPlayer exoPlayer;
-    private Surface surface;
-    private final TextureRegistry.SurfaceTextureEntry textureEntry;
-    private QueuingEventSink eventSink;
-    private final EventChannel eventChannel;
-    private static final String USER_AGENT = "User-Agent";
+  private final Handler mainHandler = new Handler(Looper.getMainLooper());
+  private boolean isDisposed = false;
 
-    @VisibleForTesting boolean isInitialized = false;
-    private final VideoPlayerOptions options;
-    private DefaultHttpDataSource.Factory httpDataSourceFactory = new DefaultHttpDataSource.Factory();
+  /** A closure-compatible signature since {@link java.util.function.Supplier} is API level 24. */
+  public interface ExoPlayerProvider {
+    /**
+     * Returns a new {@link ExoPlayer}.
+     *
+     * @return new instance.
+     */
+    @NonNull
+    ExoPlayer get();
+  }
 
-    // MUX Fields
-    private MuxStatsExoPlayer muxStatsExoPlayer = null;
-    private CustomerData customerData = new CustomerData();
+  /** A handler to run when dispose is called. */
+  public interface DisposeHandler {
+    void onDispose();
+  }
 
-    VideoPlayer(
-            Context context,
-            EventChannel eventChannel,
-            TextureRegistry.SurfaceTextureEntry textureEntry,
-            String dataSource,
-            String formatHint,
-            @NonNull Map<String, String> httpHeaders,
-            VideoPlayerOptions options) {
-        this.eventChannel = eventChannel;
-        this.textureEntry = textureEntry;
-        this.options = options;
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi
+  // Error thrown for this-escape warning on JDK 21+ due to
+  // https://bugs.openjdk.org/browse/JDK-8015831.
+  // Keeping behavior as-is and addressing the warning could cause a regression:
+  // https://github.com/flutter/packages/pull/10193
+  @SuppressWarnings("this-escape")
+  public VideoPlayer(
+      @NonNull VideoPlayerCallbacks events,
+      @NonNull MediaItem mediaItem,
+      @NonNull VideoPlayerOptions options,
+      @Nullable SurfaceProducer surfaceProducer,
+      @NonNull ExoPlayerProvider exoPlayerProvider) {
+    this.videoPlayerEvents = events;
+    this.surfaceProducer = surfaceProducer;
+    exoPlayer = exoPlayerProvider.get();
 
-        exoPlayer = new ExoPlayer.Builder(context).build();
-        Uri uri = Uri.parse(dataSource);
-
-        buildHttpDataSourceFactory(httpHeaders);
-        DataSource.Factory dataSourceFactory =
-                new DefaultDataSource.Factory(context, httpDataSourceFactory);
-
-        // ✅ FIXED: Restored buildMediaSource call so video actually loads
-        MediaSource mediaSource = buildMediaSource(uri, dataSourceFactory, formatHint);
-
-        exoPlayer.setMediaSource(mediaSource);
-        exoPlayer.prepare();
-
-        setUpVideoPlayer(exoPlayer, new QueuingEventSink());
-
-        // ✅ MUX Initialization logic
-        if (Objects.equals(httpHeaders.get("enableMuxAnalytics"), "true")) {
-            initializeMUXDataAnalytics(context, uri.toString(), httpHeaders);
-        }
+    // Try to get the track selector from the ExoPlayer if it was built with one
+    if (exoPlayer.getTrackSelector() instanceof DefaultTrackSelector) {
+      trackSelector = (DefaultTrackSelector) exoPlayer.getTrackSelector();
     }
 
-    @VisibleForTesting
-    public void buildHttpDataSourceFactory(@NonNull Map<String, String> httpHeaders) {
-        final boolean httpHeadersNotEmpty = !httpHeaders.isEmpty();
-        final String userAgent =
-                httpHeadersNotEmpty && httpHeaders.containsKey(USER_AGENT)
-                        ? httpHeaders.get(USER_AGENT)
-                        : "ExoPlayer";
+    exoPlayer.setMediaItem(mediaItem);
+    exoPlayer.prepare();
+    exoPlayerEventListener = createExoPlayerEventListener(exoPlayer, surfaceProducer);
+    exoPlayer.addListener(exoPlayerEventListener);
+    setAudioAttributes(exoPlayer, options.mixWithOthers);
+  }
 
-        httpDataSourceFactory.setUserAgent(userAgent).setAllowCrossProtocolRedirects(true);
+  public void setDisposeHandler(@Nullable DisposeHandler handler) {
+    disposeHandler = handler;
+  }
 
-        if (httpHeadersNotEmpty) {
-            httpDataSourceFactory.setDefaultRequestProperties(httpHeaders);
+  @NonNull
+  protected abstract ExoPlayerEventListener createExoPlayerEventListener(
+      @NonNull ExoPlayer exoPlayer, @Nullable SurfaceProducer surfaceProducer);
+
+  private static void setAudioAttributes(ExoPlayer exoPlayer, boolean isMixMode) {
+    exoPlayer.setAudioAttributes(
+        new AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+        !isMixMode);
+  }
+
+  /**
+   * Helper method to extract a long value from a Format field, returning null if the value is
+   * Format.NO_VALUE.
+   *
+   * @param value The format value to check.
+   * @return The value as a Long, or null if it's Format.NO_VALUE.
+   */
+  private static Long getFormatValue(int value) {
+    return value != Format.NO_VALUE ? (long) value : null;
+  }
+
+  /**
+   * Helper method to extract a double value from a Format field, returning null if the value is
+   * Format.NO_VALUE.
+   *
+   * @param value The format value to check.
+   * @return The value as a Double, or null if it's Format.NO_VALUE.
+   */
+  private static Double getFormatValue(double value) {
+    return value != Format.NO_VALUE ? value : null;
+  }
+
+  @Override
+  public void play() {
+    exoPlayer.play();
+  }
+
+  @Override
+  public void pause() {
+    exoPlayer.pause();
+  }
+
+  @Override
+  public void setLooping(boolean looping) {
+    exoPlayer.setRepeatMode(looping ? REPEAT_MODE_ALL : REPEAT_MODE_OFF);
+  }
+
+  @Override
+  public void setVolume(double volume) {
+    float bracketedValue = (float) Math.max(0.0, Math.min(1.0, volume));
+    exoPlayer.setVolume(bracketedValue);
+  }
+
+  @Override
+  public void setPlaybackSpeed(double speed) {
+    // We do not need to consider pitch and skipSilence for now as we do not handle them and
+    // therefore never diverge from the default values.
+    final PlaybackParameters playbackParameters = new PlaybackParameters((float) speed);
+
+    exoPlayer.setPlaybackParameters(playbackParameters);
+  }
+
+  @Override
+  public long getCurrentPosition() {
+    return exoPlayer.getCurrentPosition();
+  }
+
+  @Override
+  public long getBufferedPosition() {
+    return exoPlayer.getBufferedPosition();
+  }
+
+  @Override
+  public void seekTo(long position) {
+    exoPlayer.seekTo(position);
+  }
+
+  @NonNull
+  public ExoPlayer getExoPlayer() {
+    return exoPlayer;
+  }
+
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi
+  @Override
+  public @NonNull NativeAudioTrackData getAudioTracks() {
+    List<ExoPlayerAudioTrackData> audioTracks = new ArrayList<>();
+
+    // Get the current tracks from ExoPlayer
+    Tracks tracks = exoPlayer.getCurrentTracks();
+
+    // Iterate through all track groups
+    for (int groupIndex = 0; groupIndex < tracks.getGroups().size(); groupIndex++) {
+      Tracks.Group group = tracks.getGroups().get(groupIndex);
+
+      // Only process audio tracks
+      if (group.getType() == C.TRACK_TYPE_AUDIO) {
+        for (int trackIndex = 0; trackIndex < group.length; trackIndex++) {
+          Format format = group.getTrackFormat(trackIndex);
+          boolean isSelected = group.isTrackSelected(trackIndex);
+
+          // Create audio track data with metadata
+          ExoPlayerAudioTrackData audioTrack =
+              new ExoPlayerAudioTrackData(
+                  (long) groupIndex,
+                  (long) trackIndex,
+                  format.label,
+                  format.language,
+                  isSelected,
+                  getFormatValue(format.bitrate),
+                  getFormatValue(format.sampleRate),
+                  getFormatValue(format.channelCount),
+                  format.codecs != null ? format.codecs : null);
+
+          audioTracks.add(audioTrack);
         }
+      }
+    }
+    return new NativeAudioTrackData(audioTracks);
+  }
+
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi
+  @Override
+  public void selectAudioTrack(long groupIndex, long trackIndex) {
+    if (trackSelector == null) {
+      throw new IllegalStateException("Cannot select audio track: track selector is null");
     }
 
-    private MediaSource buildMediaSource(
-            Uri uri, DataSource.Factory mediaDataSourceFactory, String formatHint) {
-        int type;
-        if (formatHint == null) {
-            type = Util.inferContentType(uri);
-        } else {
-            switch (formatHint) {
-                case FORMAT_SS: type = C.CONTENT_TYPE_SS; break;
-                case FORMAT_DASH: type = C.CONTENT_TYPE_DASH; break;
-                case FORMAT_HLS: type = C.CONTENT_TYPE_HLS; break;
-                case FORMAT_OTHER: type = C.CONTENT_TYPE_OTHER; break;
-                default: type = -1; break;
+    // Get current tracks
+    Tracks tracks = exoPlayer.getCurrentTracks();
+
+    if (groupIndex < 0 || groupIndex >= tracks.getGroups().size()) {
+      throw new IllegalArgumentException(
+          "Cannot select audio track: groupIndex "
+              + groupIndex
+              + " is out of bounds (available groups: "
+              + tracks.getGroups().size()
+              + ")");
+    }
+
+    Tracks.Group group = tracks.getGroups().get((int) groupIndex);
+
+    // Verify it's an audio track
+    if (group.getType() != C.TRACK_TYPE_AUDIO) {
+      throw new IllegalArgumentException(
+          "Cannot select audio track: group at index "
+              + groupIndex
+              + " is not an audio track (type: "
+              + group.getType()
+              + ")");
+    }
+
+    // Verify the track index is valid
+    if (trackIndex < 0 || (int) trackIndex >= group.length) {
+      throw new IllegalArgumentException(
+          "Cannot select audio track: trackIndex "
+              + trackIndex
+              + " is out of bounds (available tracks in group: "
+              + group.length
+              + ")");
+    }
+
+    // Get the track group and create a selection override
+    TrackGroup trackGroup = group.getMediaTrackGroup();
+    TrackSelectionOverride override = new TrackSelectionOverride(trackGroup, (int) trackIndex);
+
+    // Apply the track selection override
+    trackSelector.setParameters(
+        trackSelector.buildUponParameters().setOverrideForType(override).build());
+  }
+
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi
+  @Override
+  public @NonNull NativeVideoTrackData getVideoTracks() {
+    List<ExoPlayerVideoTrackData> videoTracks = new ArrayList<>();
+
+    // Get the current tracks from ExoPlayer
+    Tracks tracks = exoPlayer.getCurrentTracks();
+
+    // Iterate through all track groups
+    for (int groupIndex = 0; groupIndex < tracks.getGroups().size(); groupIndex++) {
+      Tracks.Group group = tracks.getGroups().get(groupIndex);
+
+      // Only process video tracks
+      if (group.getType() == C.TRACK_TYPE_VIDEO) {
+        for (int trackIndex = 0; trackIndex < group.length; trackIndex++) {
+          Format format = group.getTrackFormat(trackIndex);
+          boolean isSelected = group.isTrackSelected(trackIndex);
+
+          // Create video track data with metadata
+          ExoPlayerVideoTrackData videoTrack =
+              new ExoPlayerVideoTrackData(
+                  (long) groupIndex,
+                  (long) trackIndex,
+                  format.label,
+                  isSelected,
+                  getFormatValue(format.bitrate),
+                  getFormatValue(format.width),
+                  getFormatValue(format.height),
+                  getFormatValue(format.frameRate),
+                  format.codecs != null ? format.codecs : null);
+
+          videoTracks.add(videoTrack);
+        }
+      }
+    }
+    return new NativeVideoTrackData(videoTracks);
+  }
+
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi
+  @Override
+  public void enableAutoVideoQuality() {
+    if (trackSelector == null) {
+      throw new IllegalStateException("Cannot enable auto video quality: track selector is null");
+    }
+
+    // Clear video track override to enable adaptive streaming
+    trackSelector.setParameters(
+        trackSelector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_VIDEO).build());
+  }
+
+  // TODO: Migrate to stable API, see https://github.com/flutter/flutter/issues/147039.
+  @UnstableApi
+  @Override
+  public void selectVideoTrack(long groupIndex, long trackIndex) {
+    if (trackSelector == null) {
+      throw new IllegalStateException("Cannot select video track: track selector is null");
+    }
+
+    // Get current tracks
+    Tracks tracks = exoPlayer.getCurrentTracks();
+
+    if (groupIndex < 0 || groupIndex >= tracks.getGroups().size()) {
+      throw new IllegalArgumentException(
+          "Cannot select video track: groupIndex "
+              + groupIndex
+              + " is out of bounds (available groups: "
+              + tracks.getGroups().size()
+              + ")");
+    }
+
+    Tracks.Group group = tracks.getGroups().get((int) groupIndex);
+
+    // Verify it's a video track
+    if (group.getType() != C.TRACK_TYPE_VIDEO) {
+      throw new IllegalArgumentException(
+          "Cannot select video track: group at index "
+              + groupIndex
+              + " is not a video track (type: "
+              + group.getType()
+              + ")");
+    }
+
+    // Verify the track index is valid
+    if (trackIndex < 0 || (int) trackIndex >= group.length) {
+      throw new IllegalArgumentException(
+          "Cannot select video track: trackIndex "
+              + trackIndex
+              + " is out of bounds (available tracks in group: "
+              + group.length
+              + ")");
+    }
+
+    // Get the track group and create a selection override
+    TrackGroup trackGroup = group.getMediaTrackGroup();
+    TrackSelectionOverride override = new TrackSelectionOverride(trackGroup, (int) trackIndex);
+
+    // Check if the new track has different dimensions than the current track
+    Format currentFormat = exoPlayer.getVideoFormat();
+    Format newFormat = trackGroup.getFormat((int) trackIndex);
+    boolean dimensionsChanged =
+        currentFormat == null
+            || currentFormat.width != newFormat.width
+            || currentFormat.height != newFormat.height;
+
+    // When video dimensions change, we need to force a complete renderer reset to avoid
+    // surface rendering issues. We do this by temporarily disabling the video track type,
+    // which causes ExoPlayer to release the current video renderer and MediaCodec decoder.
+    // After a brief delay, we re-enable video with the new track selection, which creates
+    // a fresh renderer properly configured for the new dimensions.
+    //
+    // Why is this necessary?
+    // When switching between video tracks with different resolutions (e.g., 720p to 1080p),
+    // the existing video surface and MediaCodec decoder may not properly reconfigure for the
+    // new dimensions. This can cause visual glitches where the video appears in the wrong
+    // position (e.g., top-left corner) or the old surface remains partially visible.
+    // By disabling the video track type, we force ExoPlayer to completely release the
+    // current renderer and decoder, ensuring a clean slate for the new resolution.
+    //
+    // References:
+    // - ExoPlayer TrackSelection documentation:
+    //   https://developer.android.com/media/media3/exoplayer/track-selection
+    // - DefaultTrackSelector.setParameters() for track type disabling:
+    //
+    // https://developer.android.com/reference/androidx/media3/exoplayer/trackselection/DefaultTrackSelector.Parameters.Builder#setTrackTypeDisabled(int,boolean)
+    // - This approach is necessary because ExoPlayer doesn't provide a direct API to force
+    //   a renderer reset when dimensions change. Disabling and re-enabling the track type
+    //   is the recommended way to ensure proper resource cleanup and reinitialization.
+    // TODO(nateshmbhat): Remove this workaround once Media3 provides a supported
+    // renderer reset path or reliable resolution-changing track switches.
+    // https://github.com/flutter/flutter/issues/183824
+    if (dimensionsChanged) {
+      final boolean wasPlaying = exoPlayer.isPlaying();
+      final long currentPosition = exoPlayer.getCurrentPosition();
+
+      // Disable video track type to force renderer release
+      trackSelector.setParameters(
+          trackSelector
+              .buildUponParameters()
+              .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+              .build());
+
+      // Re-enable video with the new track selection after allowing renderer to release.
+      //
+      // Why 150ms delay?
+      // This delay is necessary to allow the MediaCodec decoder and video renderer to fully
+      // release their resources before we attempt to create new ones. Without this delay,
+      // the new decoder may be initialized before the old one is completely released, leading
+      // to resource conflicts and rendering artifacts. The 150ms value was determined through
+      // empirical testing across various Android devices and provides a reliable balance
+      // between responsiveness and ensuring complete resource cleanup. Shorter delays (e.g.,
+      // 50-100ms) were found to still cause glitches on some devices, while longer delays
+      // would unnecessarily impact user experience.
+      mainHandler.postDelayed(
+          () -> {
+            // Guard against player disposal during the delay. The isDisposed flag
+            // is the authoritative check; the trackSelector null-check is kept for
+            // safety even though it is set in the constructor.
+            if (isDisposed || trackSelector == null) {
+              return;
             }
-        }
-        switch (type) {
-            case C.CONTENT_TYPE_SS:
-                return new SsMediaSource.Factory(new DefaultSsChunkSource.Factory(mediaDataSourceFactory), mediaDataSourceFactory)
-                        .createMediaSource(MediaItem.fromUri(uri));
-            case C.CONTENT_TYPE_DASH:
-                return new DashMediaSource.Factory(new DefaultDashChunkSource.Factory(mediaDataSourceFactory), mediaDataSourceFactory)
-                        .createMediaSource(MediaItem.fromUri(uri));
-            case C.CONTENT_TYPE_HLS:
-                return new HlsMediaSource.Factory(mediaDataSourceFactory).createMediaSource(MediaItem.fromUri(uri));
-            case C.CONTENT_TYPE_OTHER:
-                return new ProgressiveMediaSource.Factory(mediaDataSourceFactory).createMediaSource(MediaItem.fromUri(uri));
-            default: throw new IllegalStateException("Unsupported type: " + type);
-        }
-    }
 
-    private void setUpVideoPlayer(ExoPlayer exoPlayer, QueuingEventSink eventSink) {
-        this.exoPlayer = exoPlayer;
-        this.eventSink = eventSink;
+            trackSelector.setParameters(
+                trackSelector
+                    .buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .setOverrideForType(override)
+                    .build());
 
-        eventChannel.setStreamHandler(
-                new EventChannel.StreamHandler() {
-                    @Override
-                    public void onListen(Object o, EventChannel.EventSink sink) {
-                        eventSink.setDelegate(sink);
-                    }
-
-                    @Override
-                    public void onCancel(Object o) {
-                        eventSink.setDelegate(null);
-                    }
-                });
-
-        surface = new Surface(textureEntry.surfaceTexture());
-        exoPlayer.setVideoSurface(surface);
-        setAudioAttributes(exoPlayer, options.mixWithOthers);
-
-        exoPlayer.addListener(
-                new Player.Listener() {
-                    @Override
-                    public void onPlaybackStateChanged(final int playbackState) {
-                        if (playbackState == Player.STATE_BUFFERING) {
-                            sendBufferingUpdate();
-                            Map<String, Object> event = new HashMap<>();
-                            event.put("event", "bufferingStart");
-                            eventSink.success(event);
-                        } else if (playbackState == Player.STATE_READY) {
-                            if (!isInitialized) {
-                                isInitialized = true;
-                                sendInitialized();
-                            }
-                            Map<String, Object> event = new HashMap<>();
-                            event.put("event", "bufferingEnd");
-                            eventSink.success(event);
-                        } else if (playbackState == Player.STATE_ENDED) {
-                            Map<String, Object> event = new HashMap<>();
-                            event.put("event", "completed");
-                            eventSink.success(event);
-                        }
-                    }
-
-                    @Override
-                    public void onPlayerError(@NonNull final PlaybackException error) {
-                        if (eventSink != null) {
-                            eventSink.error("VideoError", "Video player had error: " + error.getLocalizedMessage(), null);
-                        }
-                    }
-                });
-    }
-
-    private void initializeMUXDataAnalytics(Context context, String videoURL, Map<String, String> headers) {
-        String muxEnvKey = headers.get("muxEnvKey");
-        if (muxEnvKey == null || muxEnvKey.isEmpty()) {
-            Log.e("VideoPlayer", "Mux SDK: ❌ Environment key not found in headers");
-            return;
-        }
-
-        CustomerVideoData videoData = new CustomerVideoData();
-        String videoTitle = headers.get("vtt");
-        if (videoTitle == null || videoTitle.isEmpty()) videoTitle = headers.get("videoTitle");
-        videoData.setVideoTitle(videoTitle != null ? videoTitle : "Video");
-        videoData.setVideoSourceUrl(videoURL);
-       String videoContentType = headers.get("vctty");
-        if (videoContentType == null || videoContentType.isEmpty()) videoContentType = headers.get("videoContentType");
-        videoData.setVideoContentType(videoContentType);
-
-        String videoId = headers.get("vid");
-        if (videoId == null || videoId.isEmpty()) videoId = headers.get("videoId");
-        videoData.setVideoId(videoId);
-
-        String videoSeries = headers.get("vsr");
-        if (videoSeries == null || videoSeries.isEmpty()) videoSeries = headers.get("videoSeries");
-        videoData.setVideoSeries(videoSeries);
-
-        String videoVariantName = headers.get("vvanm");
-        if (videoVariantName == null || videoVariantName.isEmpty()) videoVariantName = headers.get("videoVariantName");
-        videoData.setVideoVariantName(videoVariantName);
-
-        CustomerViewData viewData = new CustomerViewData();
-        String viewSessionId = headers.get("xseid");
-        if (viewSessionId != null) viewData.setViewSessionId(viewSessionId);
-
-        CustomData customData = new CustomData();
-        customData.setCustomData1(headers.get("c1"));
-        customData.setCustomData2(headers.get("c2"));
-        customData.setCustomData3(headers.get("c3"));
-        customData.setCustomData4(headers.get("c4"));
-        customData.setCustomData7(headers.get("c7"));
-
-
-        customerData.setCustomerVideoData(videoData);
-        customerData.setCustomerViewData(viewData);
-        customerData.setCustomData(customData);
-
-        try {
-            muxStatsExoPlayer = new MuxStatsExoPlayer(context, muxEnvKey, exoPlayer, customerData);
-            Log.d("VideoPlayer", "Mux SDK: ✅ Successfully initialized");
-        } catch (Exception e) {
-            Log.e("VideoPlayer", "Mux SDK: ❌ Failed to initialize", e);
-        }
-    }
-
-    void sendBufferingUpdate() {
-        Map<String, Object> event = new HashMap<>();
-        event.put("event", "bufferingUpdate");
-        List<? extends Number> range = Arrays.asList(0, exoPlayer.getBufferedPosition());
-        event.put("values", Collections.singletonList(range));
-        eventSink.success(event);
-    }
-
-    private static void setAudioAttributes(ExoPlayer exoPlayer, boolean isMixMode) {
-        exoPlayer.setAudioAttributes(
-                new AudioAttributes.Builder().setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
-                !isMixMode);
-    }
-
-    void play() { exoPlayer.setPlayWhenReady(true); }
-    void pause() { exoPlayer.setPlayWhenReady(false); }
-    void setLooping(boolean value) { exoPlayer.setRepeatMode(value ? REPEAT_MODE_ALL : REPEAT_MODE_OFF); }
-    void setVolume(double value) { exoPlayer.setVolume((float) Math.max(0.0, Math.min(1.0, value))); }
-    void setPlaybackSpeed(double value) { exoPlayer.setPlaybackParameters(new PlaybackParameters(((float) value))); }
-    void seekTo(int location) { exoPlayer.seekTo(location); }
-    long getPosition() { return exoPlayer.getCurrentPosition(); }
-
-    void sendInitialized() {
-        if (isInitialized) {
-            Map<String, Object> event = new HashMap<>();
-            event.put("event", "initialized");
-            event.put("duration", exoPlayer.getDuration());
-            if (exoPlayer.getVideoFormat() != null) {
-                Format videoFormat = exoPlayer.getVideoFormat();
-                int width = videoFormat.width;
-                int height = videoFormat.height;
-                int rotationDegrees = videoFormat.rotationDegrees;
-                if (rotationDegrees == 90 || rotationDegrees == 270) {
-                    width = videoFormat.height;
-                    height = videoFormat.width;
-                }
-                event.put("width", width);
-                event.put("height", height);
-                if (rotationDegrees == 180) event.put("rotationCorrection", 180);
+            // Restore playback state
+            exoPlayer.seekTo(currentPosition);
+            if (wasPlaying) {
+              exoPlayer.play();
             }
-            eventSink.success(event);
-        }
+          },
+          150);
+      return;
     }
 
-    void dispose() {
-        if (muxStatsExoPlayer != null) {
-            muxStatsExoPlayer.release();
-        }
-        if (isInitialized) {
-            exoPlayer.stop();
-        }
-        textureEntry.release();
-        eventChannel.setStreamHandler(null);
-        if (surface != null) surface.release();
-        if (exoPlayer != null) exoPlayer.release();
+    // Apply the track selection override normally if dimensions haven't changed
+    trackSelector.setParameters(
+        trackSelector.buildUponParameters().setOverrideForType(override).build());
+  }
+
+  public void dispose() {
+    isDisposed = true;
+    mainHandler.removeCallbacksAndMessages(null);
+    if (disposeHandler != null) {
+      disposeHandler.onDispose();
     }
+    if (exoPlayerEventListener != null) {
+      exoPlayerEventListener.dispose();
+      exoPlayerEventListener = null;
+    }
+    exoPlayer.release();
+  }
 }
